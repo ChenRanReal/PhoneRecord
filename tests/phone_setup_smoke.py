@@ -39,6 +39,9 @@ class Phone:
         self.deny = False
         self.status = "4"
         self.schema = True
+        self.web_busy = False
+        self.challenge = "0123456789abcdef"
+        self.record_page_missing = False
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -61,10 +64,17 @@ class Phone:
                 """Expose selected options, checkbox wire values and CRLF-wrapped inputs."""
                 owner.requests.append(("GET", self.path.split("?")[0]))
                 if self.path == "/":
-                    self.answer("logon_content", cookie=True)
+                    if owner.web_busy:
+                        self.answer("Service Unavailable", 503)
+                    else:
+                        self.answer("logon_content", cookie=bool(owner.challenge))
                 elif self.path.startswith("/key==nonce"):
-                    self.answer("0123456789abcdef")
+                    self.answer(owner.challenge)
                 elif self.path == "/record.htm":
+                    if owner.record_page_missing:
+                        owner.challenge = ""
+                        self.answer("Not Found", 404)
+                        return
                     fields = dict(owner.record)
                     if not owner.schema:
                         fields.pop("CheckBoxManager")
@@ -159,6 +169,28 @@ def main():
     checks = []
     with tempfile.TemporaryDirectory(prefix="PhoneRecord-setup-测试-%!&'-") as temporary:
         root = pathlib.Path(temporary)
+        cases = (
+            ("record_page_missing", True, "SETUP_RECORD_PAGE_NOT_FOUND", "zh-TW", "HTTP 404"),
+            ("challenge", "", "SETUP_LOGIN_CHALLENGE_UNAVAILABLE", "zh-CN", "登录挑战码"),
+            ("web_busy", True, "SETUP_WEB_BUSY", "en", "HTTP 503"),
+        )
+        for field, value, cause, language, expected_text in cases:
+            with Phone() as phone:
+                setattr(phone, field, value)
+                app = App(root, args.exe.resolve(), output, field, phone_port=phone.port, password="synthetic-setup")
+                pathlib.Path(str(app.config) + ".ui").write_text("language=" + language + "\n", encoding="utf-8")
+                failed = command(app, "--phone-setup-preview", expected=1)
+                assert failed["code"] == "SETUP_AUTH_FAILED" and failed["cause"] == cause, failed
+                assert expected_text in failed["cause_message"] and not phone.writes, failed
+                assert not any(method == "POST" and path != "/" for method, path in phone.requests)
+                if field == "record_page_missing":
+                    assert "/record.htm" in failed["cause_message"] and "{record_page}" not in failed["cause_message"]
+                    assert ("POST", "/") in phone.requests and ("GET", "/record.htm") in phone.requests
+                    assert phone.requests.count(("GET", "/key==nonce")) > 1
+                else:
+                    assert all(method == "GET" for method, _ in phone.requests)
+        checks.append("setup distinguishes busy web service, an empty challenge, and a recording-page 404 that precedes an empty retry")
+
         with Phone() as phone:
             app = App(root, args.exe.resolve(), output, "native", phone_port=phone.port, password="synthetic-setup")
             before_record, before_actions = copy.deepcopy(phone.record), copy.deepcopy(phone.actions)

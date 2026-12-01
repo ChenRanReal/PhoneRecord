@@ -61,6 +61,8 @@ public:
             if (valid) { rememberRecordState(body); saveCookie(); return authSuccess("AUTH_CACHE_VALID"); }
             if (idleOnly && requestDeferred_) return false;
         }
+        // Retain recording-page evidence if a later login retry gets an empty challenge.
+        const char* recordPageFailure = "";
         // One whole challenge. Returns null on success, otherwise the failure code the retry loop may recover from.
         const auto tryLogin = [&](bool allowCache) -> const char* {
             string head, body;
@@ -99,7 +101,11 @@ public:
             if (head.find("503") != string::npos) return "PHONE_BUSY";
             if (loginPage(body) || head.find("200") == string::npos) return "AUTH_REJECTED";
             if (!sessionCookie.empty()) cookie_ = sessionCookie;
-            if (!request("GET", activeDeviceProfile().record_page, "", head, body, idleOnly) || !protectedPage(head, body)) return "AUTH_VERIFY_FAILED";
+            if (!request("GET", activeDeviceProfile().record_page, "", head, body, idleOnly) || !protectedPage(head, body)) {
+                if (responseStatus(head) == 404) recordPageFailure = "AUTH_RECORD_PAGE_NOT_FOUND";
+                else if (!recordPageFailure[0]) recordPageFailure = "AUTH_RECORD_PAGE_UNAVAILABLE";
+                return "AUTH_VERIFY_FAILED";
+            }
             notePhonePage(body);
             rememberRecordState(body);
             saveCookie();
@@ -123,7 +129,7 @@ public:
             cookie_.clear();
             Sleep(backoff);
         }
-        return authFailure(failure ? failure : "AUTH_SESSION_INVALID", idleOnly);
+        return authFailure(failure ? failure : "AUTH_SESSION_INVALID", idleOnly, recordPageFailure);
     }
 
     /// Send a single Start action and wait only for local RTP evidence, never extra HTTP polling.
@@ -201,11 +207,19 @@ public:
         if (diagnosticSnapshot().callActive || g_sessionCount > 0) { add("idle", "pending", "idle"); done("deferred"); return; }
         const bool local = diagnosticSnapshot().localHealth.status == 1;
         add("local", local ? "pass" : "fail", local ? "local_ok" : "local_fix");
-        if (!diagnosticSnapshot().authenticated) { add("authentication", "pending", "auth_fix"); done("unavailable"); return; }
+        const auto authentication = diagnosticSnapshot();
+        if (!authentication.authenticated) {
+            const char* advice = "auth_fix";
+            if (authentication.detail == "AUTH_RECORD_PAGE_NOT_FOUND") advice = "record_page_not_found";
+            else if (authentication.detail == "AUTH_RECORD_PAGE_UNAVAILABLE") advice = "record_page_unavailable";
+            add("authentication", "pending", advice); done("unavailable"); return;
+        }
         string head, body;
         if (!request("GET", activeDeviceProfile().record_page, "", head, body, true) || !protectedPage(head, body)) {
-            if (loginPage(body) || head.find("401") != string::npos) { stale_ = true; diagnosticUpdate([](DiagnosticSnapshot& state) { state.authenticated = false; }); diagnosticHealth(true, false, "AUTH_EXPIRED"); }
-            add("authentication", "pending", "auth_fix"); done(requestDeferred_ ? "deferred" : "unavailable"); return;
+            const int status = responseStatus(head);
+            if (loginPage(body) || status == 401) { stale_ = true; diagnosticUpdate([](DiagnosticSnapshot& state) { state.authenticated = false; }); diagnosticHealth(true, false, "AUTH_EXPIRED"); }
+            add("authentication", "pending", requestDeferred_ ? "auth_fix" : status == 404 ? "record_page_not_found" : "record_page_unavailable");
+            done(requestDeferred_ ? "deferred" : "unavailable"); return;
         }
         add("authentication", "pass", "auth_ok");
         notePhonePage(body);
@@ -262,12 +276,12 @@ public:
     bool staleSession() const { return stale_; }
 
 private:
-    /// Mark authentication failure without revealing credentials or invalidating a good cache.
-    bool authFailure(const char* code, bool background = false) {
+    /// Mark authentication failure with optional safe evidence, retaining the existing diagnostic code.
+    bool authFailure(const char* code, bool background = false, const char* detail = "") {
         readyObserved_ = 0;
         diagnosticUpdate([](DiagnosticSnapshot& state) { state.authenticated = false; });
         diagnosticHealth(true, false, code);
-        diagnosticStage(RecordingStage::Failed, code);
+        diagnosticStage(RecordingStage::Failed, code, detail);
         if (background) {
             // The health timer retries every minute; one line per five minutes keeps the event list readable.
             static ULONGLONG lastBackgroundFailure = 0;
@@ -296,6 +310,15 @@ private:
         if (!marker) return false;
         for (; *marker; ++marker) if (*marker && body.find(*marker) != string::npos) return true;
         return false;
+    }
+
+    /// Read the status code from the HTTP status line without searching header values.
+    static int responseStatus(const string& head) {
+        std::istringstream statusLine(head.substr(0, head.find("\r\n")));
+        string protocol;
+        int status = 0;
+        statusLine >> protocol >> status;
+        return status;
     }
 
     /// Require an authenticated recording page, not merely a successful HTTP status.

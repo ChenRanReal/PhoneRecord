@@ -664,7 +664,7 @@ private:
             const bool media = runtime && item.key == "runtime";
             body += L"[" + wstring(uiText(("compat." + string(media ? "pass" : item.status)).c_str())) + L"] ";
             body += uiText(("compat.item." + item.key).c_str()); body += L"\r\n";
-            body += uiText(("compat.advice." + string(media ? "runtime_ok" : item.advice)).c_str()); body += L"\r\n\r\n";
+            body += recordingPageUiText(("compat.advice." + string(media ? "runtime_ok" : item.advice)).c_str()); body += L"\r\n\r\n";
         }
         body += uiText("compat.no_changes"); body += L"\r\n\r\n"; body += uiText("compat.next");
         return body;
@@ -1202,7 +1202,7 @@ private:
             }
         } else {
             wstring message = result.ok && progress.apply ? uiText("setup.direct_done") : uiText(("setup." + result.code).c_str());
-            if (!result.cause.empty()) message += L"\r\n" + wstring(uiText(("setup." + result.cause).c_str()));
+            if (!result.cause.empty()) message += L"\r\n" + recordingPageUiText(("setup." + result.cause).c_str());
             if (!result.backup.empty()) message += L"\r\n\r\n" + wstring(uiText("setup.direct_backup")) + L"\r\n" + utf8ToWide(result.backup);
             MessageBoxW(window_, message.c_str(), uiText("button.phone_setup_direct"), MB_OK | (result.ok ? MB_ICONINFORMATION : MB_ICONWARNING));
             if (result.ok && !g_stopping && IsWindow(window_)) requestCompatibility();

@@ -12,6 +12,20 @@ struct PhoneSetupResult {
     bool ok = false, applied = false, rollbackAttempted = false, rollbackVerified = false;
 };
 
+/// Explain the just-failed login consistently in the setup dialog and command-line report.
+static PhoneSetupResult phoneSetupAuthenticationFailure() {
+    const auto state = diagnosticSnapshot();
+    PhoneSetupResult result;
+    result.code = "SETUP_AUTH_FAILED";
+    if (state.detail == "AUTH_RECORD_PAGE_NOT_FOUND") result.cause = "SETUP_RECORD_PAGE_NOT_FOUND";
+    else if (state.detail == "AUTH_RECORD_PAGE_UNAVAILABLE") result.cause = "SETUP_RECORD_PAGE_UNAVAILABLE";
+    else if (state.code == "AUTH_SESSION_INVALID" || state.code == "AUTH_NONCE_FAILED") result.cause = "SETUP_LOGIN_CHALLENGE_UNAVAILABLE";
+    else if (state.code == "AUTH_REJECTED") result.cause = "SETUP_LOGIN_REJECTED";
+    else if (state.code == "PHONE_BUSY") result.cause = "SETUP_WEB_BUSY";
+    else if (state.code == "PHONE_UNREACHABLE" || state.code == "AUTH_POST_FAILED") result.cause = "SETUP_WEB_UNREACHABLE";
+    return result;
+}
+
 /// Owned coordinator snapshot; only completed previews may be confirmed by the GUI.
 struct PhoneSetupProgress {
     uint64_t revision = 0;

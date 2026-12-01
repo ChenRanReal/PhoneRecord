@@ -160,7 +160,7 @@ private:
                 PhoneSetupResult result;
                 if (diagnosticSnapshot().callActive || g_sessionCount > 0) result.code = "SETUP_PHONE_BUSY";
                 else if (!runLocalChecks()) result.code = "SETUP_LOCAL_NOT_READY";
-                else if (!diagnosticSnapshot().authenticated && !g_phone.login()) result.code = "SETUP_AUTH_FAILED";
+                else if (!diagnosticSnapshot().authenticated && !g_phone.login()) result = phoneSetupAuthenticationFailure();
                 else result = g_phone.configurePhone(operation == "setup_apply", setupPlan);
                 std::lock_guard<std::mutex> guard(mutex_);
                 setupProgress_.result = std::move(result);

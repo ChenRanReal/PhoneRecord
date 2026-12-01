@@ -303,11 +303,11 @@ class FakePhone:
             """Serve the existing challenge protocol without logging request bodies."""
             protocol_version = "HTTP/1.1"
 
-            def answer(self, body: str, *, cookie: bool = False, framing: str = "length"):
+            def answer(self, body: str, *, cookie: bool = False, framing: str = "length", status: int = 200):
                 """Send fixed-length replies, and exercise the orderly-close legacy path when requested."""
                 data = body.encode()
                 persistent = startup_framing == "complete" and framing != "legacy"
-                self.send_response(200)
+                self.send_response(status)
                 if framing != "legacy":
                     self.send_header("Content-Length", str(len(data)))
                 self.send_header("Connection", "keep-alive" if persistent else "close")
@@ -351,6 +351,10 @@ class FakePhone:
                     if self.headers.get("Cookie") != f"auth={owner.cookie}":
                         owner.errors.append("invalid protected-page cookie")
                     settings = owner.compatibility
+                    status = settings.get("record_http_status", 200)
+                    if status != 200:
+                        self.answer("Recording page unavailable", status=status)
+                        return
                     checked = " checked" if settings["enabled"] else ""
                     fields = ""
                     if settings["schema"]:

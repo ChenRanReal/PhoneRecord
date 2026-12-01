@@ -23,7 +23,7 @@ static bool writePhoneSetupReport(const wstring& path, const PhoneSetupResult& r
     output << "{\"version\":" << jsonQuoted(kProductVersion) << ",\"ok\":" << (result.ok ? "true" : "false")
         << ",\"code\":" << jsonQuoted(result.code) << ",\"message\":" << jsonQuoted(wideToUtf8(uiText(("setup." + result.code).c_str())))
         << ",\"target\":" << jsonQuoted(phoneAddress() + ":" + std::to_string(g_cfg.phonePort))
-        << ",\"cause\":" << jsonQuoted(result.cause) << ",\"cause_message\":" << jsonQuoted(result.cause.empty() ? "" : wideToUtf8(uiText(("setup." + result.cause).c_str())))
+        << ",\"cause\":" << jsonQuoted(result.cause) << ",\"cause_message\":" << jsonQuoted(result.cause.empty() ? "" : wideToUtf8(recordingPageUiText(("setup." + result.cause).c_str())))
         << ",\"plan_id\":" << jsonQuoted(result.planId) << ",\"backup\":" << jsonQuoted(result.backup)
         << ",\"applied\":" << (result.applied ? "true" : "false") << ",\"rollback_attempted\":" << (result.rollbackAttempted ? "true" : "false")
         << ",\"rollback_verified\":" << (result.rollbackVerified ? "true" : "false") << ",\"real_call_verified\":false,\"changes\":[";
@@ -96,7 +96,7 @@ static int runPhoneSetupCommand(const string& action, const string& plan, const 
         const bool local = ports.bindPort(SOCK_STREAM, 0, g_cfg.advertiseIp) && ports.bindPort(SOCK_STREAM, g_cfg.controlPort, "0.0.0.0") && ports.bindPort(SOCK_STREAM, g_cfg.hookPort, "0.0.0.0");
         if (local) for (int port = g_cfg.udpPortStart; port <= g_cfg.udpPortEnd && !udp; ++port) udp = ports.bindPort(SOCK_DGRAM, port, "0.0.0.0");
         if (!local || !udp) result.code = "SETUP_LOCAL_NOT_READY";
-        else { Sleep(1200); if (!g_phone.login()) result.code = "SETUP_AUTH_FAILED"; else result = g_phone.configurePhone(action == "apply", plan, restore); }
+        else { Sleep(1200); if (!g_phone.login()) result = phoneSetupAuthenticationFailure(); else result = g_phone.configurePhone(action == "apply", plan, restore); }
     }
     if (!writePhoneSetupReport(report, result)) return 2;
     return result.ok ? 0 : 1;

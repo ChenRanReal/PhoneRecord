@@ -73,6 +73,13 @@ def main() -> int:
                 assert "Ready for call acceptance" in body and "two-way" in body.lower() and "127.0.0.1" not in body
                 checks.append("matching profile/settings use GET only and leave real-call/speech acceptance pending")
 
+                for language in (0, 1, 2):
+                    select_language(window, language)
+                    model_help = select_help(window, 3)
+                    assert all(version in model_help for version in ("2.4.7.9.1", "2.12.17.8.1", "2.12.0.7274"))
+                    assert "/record.htm" in model_help and "HTTP 404" in model_help
+                checks.append("all three desktop languages show the three observed hardware/firmware combinations")
+
                 cases = [("codec", "G722", "codec"), ("enabled", False, "enabled"), ("mode", "2", "mode"),
                          ("server", "198.51.100.7", "address"), ("control", app.control + 1, "control_port")]
                 for setting, invalid, key in cases:
@@ -87,6 +94,17 @@ def main() -> int:
                 assert report["verdict"] == "settings" and sum(item["status"] == "fail" for item in report["checks"]) == 2
                 phone.callback_port -= 1
                 checks.append("disabled recording, wrong mode/codec/server/control port and mismatched callbacks produce targeted fixes without exposing values")
+
+                for status, advice in ((404, "record_page_not_found"), (403, "record_page_unavailable")):
+                    phone.compatibility["record_http_status"] = status
+                    report = run_check(window, app)
+                    assert report["verdict"] == "unavailable"
+                    assert any(item["key"] == "authentication" and item["advice"] == advice for item in report["checks"])
+                    body = select_help(window, 5)
+                    assert "/record.htm" in body and "{record_page}" not in body and "127.0.0.1" not in body
+                    assert ("HTTP 404" in body) == (status == 404)
+                phone.compatibility.pop("record_http_status")
+                checks.append("failed protected recording-page reads display its known path and identify HTTP 404")
 
                 phone.compatibility["schema"] = False
                 assert run_check(window, app)["verdict"] == "unsupported"

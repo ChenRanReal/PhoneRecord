@@ -15,8 +15,12 @@ PhoneSetupResult PhoneClient::configurePhone(bool apply, const string& expectedP
     if (!g_cfg.errors().empty() || g_cfg.hookPort == 0) return finish("SETUP_CONFIG_INVALID");
     if (diagnosticSnapshot().callActive || g_sessionCount > 0) return finish("SETUP_PHONE_BUSY");
     string head, body; SetupForm beforeRecord, beforeActions; bool supportedOptions = false;
+    const char* recordPageCause = "";
     const auto read = [&](SetupForm& record, SetupForm& actions) {
-        if (!request("GET", profile.record_page, "", head, body, true) || !protectedPage(head, body)) return false;
+        if (!request("GET", profile.record_page, "", head, body, true) || !protectedPage(head, body)) {
+            if (!requestDeferred_) recordPageCause = responseStatus(head) == 404 ? "SETUP_RECORD_PAGE_NOT_FOUND" : "SETUP_RECORD_PAGE_UNAVAILABLE";
+            return false;
+        }
         std::smatch status;
         if (!profile.record_status_regex[0] || !std::regex_search(body, status, std::regex(profile.record_status_regex)) || status[1].str() != std::to_string(profile.ready_state)) return false;
         record = setupReadForm(body);
@@ -33,7 +37,10 @@ PhoneSetupResult PhoneClient::configurePhone(bool apply, const string& expectedP
         if (!ok && result.cause.empty()) result.cause = denied ? "SETUP_WRITE_DENIED" : "SETUP_WRITE_FAILED";
         return ok;
     };
-    if (!read(beforeRecord, beforeActions)) return finish("SETUP_PHONE_UNAVAILABLE_OR_BUSY");
+    if (!read(beforeRecord, beforeActions)) {
+        result.cause = recordPageCause;
+        return finish("SETUP_PHONE_UNAVAILABLE_OR_BUSY");
+    }
     for (const char* key : {profile.field_enable, profile.field_type, profile.field_codec, profile.field_address, profile.field_port, profile.field_checkbox_manager})
         if (!key[0] || !beforeRecord.values.count(key)) return finish("SETUP_UNSUPPORTED");
     if (!beforeRecord.checkboxes.count(profile.field_enable)) return finish("SETUP_UNSUPPORTED");

@@ -18,6 +18,17 @@ static const wchar_t* uiText(const char* key) {
     return language == 2 ? L"[Missing text]" : L"[缺少文案]";
 }
 
+/// Insert the built-in recording-page path where a localized message requests it.
+static wstring recordingPageUiText(const char* key) {
+    wstring message = uiText(key);
+    constexpr wchar_t token[] = L"{record_page}";
+    const size_t position = message.find(token);
+    if (position != wstring::npos)
+        message.replace(position, std::size(token) - 1,
+                        strcmp(prText(activeDeviceProfile().record_page), "/record.htm") == 0 ? L" /record.htm" : L"");
+    return message;
+}
+
 /// Map stable diagnostic codes to actionable operator guidance in the existing locale.
 static const wchar_t* diagnosticHint(const string& code) {
     if (code == "DIRECTORY_SYNC_OK") return uiText("directory.done");
