@@ -1,5 +1,8 @@
 #pragma once
 
+#include <charconv>
+#include <string_view>
+
 /// Serialized web client. Paths, tokens and timing come from the active device model.
 class PhoneClient {
 public:
@@ -391,12 +394,69 @@ private:
 
     /// Extract a case-insensitive header value without retaining the complete response in logs.
     static string headerValue(const string& head, const string& name) {
-        const string needle = toLower(name) + ":";
-        size_t position = toLower(head).find(needle);
-        if (position == string::npos) return "";
-        position += needle.size();
-        return trim(head.substr(position, head.find("\r\n", position) - position));
+        const string prefix = toLower(name) + ":";
+        const string lower = toLower(head);
+        size_t line = head.find("\r\n");
+        while (line != string::npos) {
+            line += 2;
+            const size_t end = head.find("\r\n", line);
+            if (lower.compare(line, prefix.size(), prefix) == 0)
+                return trim(head.substr(line + prefix.size(), end - line - prefix.size()));
+            line = end;
+        }
+        return "";
     }
+
+    /// Identify how many bytes are needed before a response can be used.
+    enum class ResponseFraming { Close, Length, Chunked, Invalid };
+
+    /// Interpret the phone's response headers. Transfer-Encoding takes precedence over Content-Length.
+    static ResponseFraming responseFraming(const string& head, size_t& length) {
+        const string transfer = toLower(headerValue(head, "Transfer-Encoding"));
+        if (!transfer.empty()) {
+            const size_t comma = transfer.rfind(',');
+            const string coding = comma == string::npos ? transfer : trim(transfer.substr(comma + 1));
+            return coding == "chunked" ? ResponseFraming::Chunked : ResponseFraming::Close;
+        }
+        const string value = headerValue(head, "Content-Length");
+        if (value.empty()) return ResponseFraming::Close;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), length);
+        return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()
+            ? ResponseFraming::Length : ResponseFraming::Invalid;
+    }
+
+    /// Incrementally validate and decode standard chunks as socket reads arrive.
+    struct ResponseChunks {
+        /// Offset of the next chunk-size line in the unmodified body.
+        size_t offset = 0;
+        /// Whether the body has started using standard chunk framing.
+        bool framed = false;
+        /// Decoded payload from chunks whose size and trailing CRLF have been verified.
+        string content;
+
+        /// Return true once all chunks and the optional trailer are complete.
+        bool receive(std::string_view body) {
+            for (;;) {
+                const size_t lineEnd = body.find("\r\n", offset);
+                if (lineEnd == std::string_view::npos) return false;
+                auto digits = body.substr(offset, lineEnd - offset);
+                digits = digits.substr(0, digits.find(';'));
+                size_t length = 0;
+                if (digits.empty()) return false;
+                const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), length, 16);
+                if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size()) return false;
+                framed = true;
+                const size_t start = lineEnd + 2;
+                if (length == 0)
+                    return body.compare(start, 2, "\r\n") == 0 || body.find("\r\n\r\n", start) != std::string_view::npos;
+                if (body.size() - start < 2 || length > body.size() - start - 2) return false;
+                const size_t end = start + length;
+                if (body.compare(end, 2, "\r\n") != 0) return false;
+                content.append(body.data() + start, length);
+                offset = end + 2;
+            }
+        }
+    };
 
     /// Reuse the known device-specific dechunking contract for legacy malformed responses.
     static string dechunk(const string& raw) {
@@ -466,15 +526,18 @@ private:
         if (!body.empty()) request << "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " << body.size() << "\r\n";
         request << "Referer: http://" << target << path << "\r\n";
         if (!cookie_.empty()) request << "Cookie: " << activeDeviceProfile().cookie_name << '=' << cookie_ << "\r\n";
-        request << "Connection: close\r\n\r\n" << body;
+        request << "Connection: keep-alive\r\n\r\n" << body;
         const string payload = request.str();
         const string safePath = path.substr(0, path.find('?'));
         LOGI("HTTP_SEND method=%s path=%s bytes=%zu cookie_present=%d", method.c_str(), safePath.c_str(), payload.size(), !cookie_.empty());
         if (!sendComplete(connection, payload, 3000)) { LOGE("HTTP_SEND_FAILED wsa=%d", WSAGetLastError()); closesocket(connection); return false; }
         if (path == activeDeviceProfile().start_path) diagnosticUpdate([](DiagnosticSnapshot& state) { state.attemptHttp = true; });
         string response;
+        size_t bodyStart = string::npos, length = 0;
+        ResponseFraming framing = ResponseFraming::Close;
+        ResponseChunks chunks;
         const ULONGLONG deadline = GetTickCount64() + 6000;
-        bool complete = false;
+        bool complete = false, orderlyClose = false;
         while (GetTickCount64() < deadline && !g_stopping) {
             if (idleOnly && (diagnosticSnapshot().callActive || g_sessionCount > 0)) { requestDeferred_ = true; break; }
             fd_set readable; FD_ZERO(&readable); FD_SET(connection, &readable);
@@ -484,17 +547,35 @@ private:
             if (!ready) continue;
             char buffer[8192];
             const int received = recv(connection, buffer, sizeof(buffer), 0);
-            if (!received) { complete = true; break; }
+            if (!received) { orderlyClose = true; break; }
             if (received == SOCKET_ERROR) { if (WSAGetLastError() == WSAEWOULDBLOCK) continue; break; }
+            const size_t priorSize = response.size();
             response.append(buffer, received);
             if (response.size() > 4 * 1024 * 1024) { LOGE("HTTP_RESPONSE_LIMIT"); break; }
+            if (bodyStart == string::npos) {
+                const size_t split = response.find("\r\n\r\n", priorSize > 3 ? priorSize - 3 : 0);
+                if (split == string::npos) continue;
+                head = response.substr(0, split);
+                bodyStart = split + 4;
+                framing = responseFraming(head, length);
+                if (framing == ResponseFraming::Invalid) break;
+            }
+            const std::string_view receivedBody(response.data() + bodyStart, response.size() - bodyStart);
+            if (framing == ResponseFraming::Chunked) complete = chunks.receive(receivedBody);
+            else if (framing == ResponseFraming::Length) complete = receivedBody.size() >= length;
+            // The phone can keep the socket open after a complete reply. It can also reset
+            // a close-requested connection before the final chunk has reached the client.
+            if (complete) break;
         }
         closesocket(connection);
         if (requestDeferred_) return false;
-        const size_t split = response.find("\r\n\r\n");
-        if (split == string::npos || !complete) { LOGE("HTTP_RESPONSE_INCOMPLETE bytes=%zu elapsed_ms=%llu", response.size(), GetTickCount64() - started); return false; }
-        head = response.substr(0, split); content = response.substr(split + 4);
-        if (toLower(head).find("chunked") != string::npos) content = dechunk(content);
+        if (complete && framing == ResponseFraming::Chunked) content = std::move(chunks.content);
+        else if (complete && framing == ResponseFraming::Length) content = response.substr(bodyStart, length);
+        else if (bodyStart != string::npos && orderlyClose && framing == ResponseFraming::Close)
+            content = response.substr(bodyStart);
+        else if (bodyStart != string::npos && orderlyClose && framing == ResponseFraming::Chunked && !chunks.framed)
+            content = dechunk(response.substr(bodyStart)); // Some legacy phones advertise chunking for plain or LF-only bodies.
+        else { LOGE("HTTP_RESPONSE_INCOMPLETE bytes=%zu elapsed_ms=%llu", response.size(), GetTickCount64() - started); return false; }
         LOGI("HTTP_RESULT method=%s path=%s status=%s body_bytes=%zu login_page=%d elapsed_ms=%llu", method.c_str(), safePath.c_str(), head.substr(0, head.find("\r\n")).c_str(), content.size(), loginPage(content), GetTickCount64() - started);
         return true;
     }

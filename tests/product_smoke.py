@@ -281,12 +281,13 @@ def http_get(port: int, path: str) -> tuple[int, str]:
 class FakePhone:
     """A local challenge/CGI fixture, explicitly unrelated to the real phone."""
 
-    def __init__(self, password: str, *, cached: bool = False):
+    def __init__(self, password: str, *, cached: bool = False, startup_framing: str = ""):
         """Prepare synthetic credentials in memory and a private loopback HTTP server."""
         self.password = password
         self.cookie = secrets.token_hex(8)
         self.nonce = secrets.token_hex(8)
         self.cached = cached
+        self.home_connections = []
         self.state = 4
         self.control_port = 0
         self.callback_port = 0
@@ -302,23 +303,48 @@ class FakePhone:
             """Serve the existing challenge protocol without logging request bodies."""
             protocol_version = "HTTP/1.1"
 
-            def answer(self, body: str, *, cookie: bool = False):
-                """Send a complete close-delimited HTTP response."""
+            def answer(self, body: str, *, cookie: bool = False, framing: str = "length"):
+                """Send fixed-length replies, and exercise the orderly-close legacy path when requested."""
                 data = body.encode()
+                persistent = startup_framing == "complete" and framing != "legacy"
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Connection", "close")
+                if framing != "legacy":
+                    self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "keep-alive" if persistent else "close")
                 if cookie:
                     self.send_header("Set-Cookie", f"auth={owner.cookie}; path=/")
                 self.end_headers()
                 self.wfile.write(data)
-                self.close_connection = True
+                self.close_connection = not persistent
+
+            def answer_chunked_home(self):
+                """Simulate the phone's persistent reply or a reset before the terminal chunk."""
+                connection = self.headers.get("Connection", "").lower()
+                owner.home_connections.append(connection)
+                truncated = startup_framing == "truncated" or connection != "keep-alive"
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Set-Cookie", f"auth={owner.cookie}; path=/")
+                self.end_headers()
+                self.wfile.write(b"7;fixture=1\r\nsession\r\n5\r\n")
+                time.sleep(0.04)
+                if truncated:
+                    self.wfile.write(b"en")
+                    time.sleep(0.04)
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH", 1, 0))
+                    self.close_connection = True
+                else:
+                    self.wfile.write(b"ended\r\n0\r\nX-Fixture: complete\r\n\r\n")
+                    self.close_connection = False
 
             def do_GET(self):
                 """Return synthetic session/nonce/state pages expected by the native client."""
                 owner.requests.append((time.monotonic(), "GET", self.path.split("?")[0]))
                 if self.path == "/":
-                    self.answer("session", cookie=not owner.cached)
+                    if startup_framing:
+                        self.answer_chunked_home()
+                    else:
+                        self.answer("session", cookie=not owner.cached)
                 elif self.path.startswith("/key==nonce"):
                     self.answer("" if owner.cached else owner.nonce)
                 elif self.path == "/record.htm":
@@ -359,7 +385,7 @@ class FakePhone:
                     expected = "offline:" + hashlib.md5(f"offline:{owner.password}:{owner.nonce}".encode()).hexdigest()
                     if fields.get("encoded") != [expected] or self.headers.get("Cookie") != f"auth={owner.nonce}":
                         owner.errors.append("challenge inputs differ from established protocol")
-                    self.answer("authenticated")
+                    self.answer("authenticated", framing="legacy" if startup_framing == "complete" else "length")
                 elif self.path == "/Start":
                     if body != "DefaultRecord=Start":
                         owner.errors.append("wrong Start body")
@@ -369,11 +395,12 @@ class FakePhone:
                     threading.Thread(target=owner.media, daemon=True).start()
                 elif self.path == "/Stop":
                     owner.state = 4
-                    self.answer("stopped")
+                    # Finish the synthetic control callback before declaring the CGI request complete.
                     if owner.control_port:
                         with socket.create_connection(("127.0.0.1", owner.control_port), timeout=3) as sock:
                             sock.sendall(f"cmd=RecordStopRequest&id={owner.session}\r\n".encode())
                             receive_line(sock)
+                    self.answer("stopped")
                 else:
                     owner.errors.append("unexpected POST endpoint")
                     self.answer("unknown")
@@ -381,7 +408,17 @@ class FakePhone:
             def log_message(self, *_):
                 """Suppress request/body output; evidence contains metadata only."""
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class FixtureServer(ThreadingHTTPServer):
+            """Allow a response fixture to request an abortive TCP close."""
+            def shutdown_request(self, request):
+                """Keep the explicit SO_LINGER reset from being replaced by a shutdown FIN."""
+                enabled, timeout = struct.unpack("HH", request.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 4))
+                if enabled and timeout == 0:
+                    self.close_request(request)
+                else:
+                    super().shutdown_request(request)
+
+        self.server = FixtureServer(("127.0.0.1", 0), Handler)
         self.worker = threading.Thread(target=self.server.serve_forever, daemon=True)
 
     @property
@@ -738,6 +775,32 @@ def main() -> int:
             return "empty nonce + valid cached session accepted and stored using DPAPI"
 
         check("cached_authentication_regression", cache)
+
+        def persistent_phone_http():
+            """Authenticate and read protected pages while complete framed replies stay connected."""
+            password = secrets.token_urlsafe(16)
+            with FakePhone(password, startup_framing="complete") as phone:
+                with App(root, exe, evidence, "persistent_http", offline=False, phone_port=phone.port, password=password) as app:
+                    wait_for(lambda: "AUTH_VERIFIED" in app.log() or "PHONE_UNREACHABLE" in app.log(),
+                             15, target="persistent HTTP authentication", log=app.log)
+                    assert "AUTH_VERIFIED" in app.log(), app.log()[-1500:]
+                    assert "HTTP_RESPONSE_INCOMPLETE" not in app.log()
+                    assert phone.home_connections == ["keep-alive"] and not phone.errors, phone.errors
+            return "fragmented chunks and trailer, persistent Content-Length, and orderly close all support login"
+
+        check("persistent_phone_http", persistent_phone_http)
+
+        def truncated_phone_http():
+            """Reject a reset in a chunk before sending the challenge or credentials."""
+            password = secrets.token_urlsafe(16)
+            with FakePhone(password, startup_framing="truncated") as phone:
+                with App(root, exe, evidence, "truncated_http", offline=False, phone_port=phone.port, password=password) as app:
+                    wait_for(lambda: "PHONE_UNREACHABLE" in app.log(), 10, target="truncated HTTP failure", log=app.log)
+                    assert "HTTP_RESPONSE_INCOMPLETE" in app.log()
+                    assert all(method == "GET" and path == "/" for _, method, path in phone.requests), phone.requests
+            return "incomplete response after reset remains a transport failure"
+
+        check("truncated_phone_http", truncated_phone_http)
 
     manifest = {"synthetic": True, "real_phone_contacted": False, "exe_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(), "results": results}
     (evidence / "results.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

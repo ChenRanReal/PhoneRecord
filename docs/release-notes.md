@@ -1,3 +1,15 @@
+# PhoneRecord 2.8.4
+
+修正部分話機網頁可開啟、PhoneRecord 卻顯示「網頁會話待驗證」的問題。PhoneRecord 現在請求保留 HTTP 連線，收到完整的分塊回應或指定長度的回應後即可繼續登入。若回應被截斷，診斷仍會記錄 `HTTP_RESPONSE_INCOMPLETE`。
+
+原有的連線設定可以直接沿用。更新後，可在話機空閒時從「診斷中心」執行「話機檢查」。
+
+**完整變更**：[v2.8.3…v2.8.4](https://github.com/ChenRanReal/PhoneRecord/compare/v2.8.3...v2.8.4)
+
+## 國際化與多語言交付
+
+Windows 客戶端沿用簡體中文、繁體中文和 English 的介面資源。預設跟隨既有的 Windows UI 語言判定，使用者選擇沿用既有偏好，缺漏翻譯仍依原有機制處理。本版沿用既有的介面字串與診斷代碼。發布說明使用繁體中文。
+
 # PhoneRecord 2.8.3
 
 2.8.3 在通話 AI 分析中加入標準 API，與原有 CLI 設定並存。可選 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages。分析頁與專案預設都可以改用 API 設定。
